@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { Camera, Leaf, Pause, Play, ShieldCheck, Wifi, AlertCircle } from "lucide-react";
 import { getDetections, getScans, setLiveStream } from "../services/api";
 import { parseServerDate } from "../utils/dates";
 
 const FEED_H = 420;
 
-const STREAM_KEY         = "drone_stream_url";   // last link used, saved in this browser
+const STREAM_KEY         = "bg_stream_url";      // saved in Settings > UAV Integration
 const POLL_MS            = 5000;                 // how often to check for new model results
 const CONNECT_TIMEOUT_MS = 15000;                // give up waiting for the first video frame
 const NEW_FOR_MS         = 30000;                // how long a result keeps its NEW tag
@@ -14,9 +15,6 @@ const corner = "absolute w-6 h-6 border-white/80";
 
 function safeGet(key) {
   try { return localStorage.getItem(key) || ""; } catch { return ""; }
-}
-function safeSet(key, value) {
-  try { localStorage.setItem(key, value); } catch { /* storage blocked */ }
 }
 
 function fmt(sec) {
@@ -28,8 +26,10 @@ function fmt(sec) {
 // Browsers play plain video files and HLS (on Safari). Everything else is treated as an MJPEG image stream.
 const isVideoUrl = (url) => /\.(m3u8|mp4|webm|ogg)(\?|$)/i.test(url);
 
+const isValidUrl = (url) => /^https?:\/\/.+/i.test(url);
+
 // ═════════════════════════════════════════════════════════════════════════════
-// DRONE STREAM (real feed from a link + results from the trained model)
+// DRONE STREAM (opens the saved link right away + results from the trained model)
 // ═════════════════════════════════════════════════════════════════════════════
 
 const STATUS_BADGE = {
@@ -39,47 +39,28 @@ const STATUS_BADGE = {
 };
 
 function DroneFeed() {
-  const [urlInput, setUrlInput]   = useState(() => safeGet(STREAM_KEY));
-  const [activeUrl, setActiveUrl] = useState("");
-  const [nonce, setNonce]         = useState(0);          // changes to force the video to reload
-  const [status, setStatus]       = useState("idle");     // idle | connecting | live | failed
-  const [paused, setPaused]       = useState(false);
-  const [elapsed, setElapsed]     = useState(0);
-  const [flight, setFlight]       = useState([]);         // model results since connecting
+  // The link saved in Settings. The feed starts with it as soon as the page opens.
+  const [streamUrl] = useState(() => safeGet(STREAM_KEY).trim());
+  const linkOk = isValidUrl(streamUrl);
+
+  const [nonce, setNonce]     = useState(0);                       // changes to force the video to reload
+  const [status, setStatus]   = useState(linkOk ? "connecting" : "idle"); // idle | connecting | live | failed
+  const [paused, setPaused]   = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [flight, setFlight]   = useState([]);                      // model results since opening
   const [serverError, setServerError] = useState(false);
-  const [formError, setFormError] = useState("");
-  const [toast, setToast]         = useState("");
+  const [toast, setToast]     = useState("");
 
   const mediaRef    = useRef(null);
-  const baselineRef = useRef(null);   // newest detection id at connect time (older ones are not "this flight")
+  const baselineRef = useRef(null);   // newest detection id when the page opened (older ones are not "this flight")
   const arrivedRef  = useRef({});     // detection id -> when this page first saw it
 
-  function connect() {
-    const url = urlInput.trim();
-    if (!/^https?:\/\/.+/i.test(url)) {
-      setFormError("Enter the full link, starting with http:// or https://");
-      return;
-    }
-    setFormError("");
-    safeSet(STREAM_KEY, url);
-    setLiveStream(url).catch(() => setToast("Connected here, but farmers can't see it yet."));
-    baselineRef.current = null;
-    arrivedRef.current = {};
-    setFlight([]);
-    setServerError(false);
-    setElapsed(0);
-    setPaused(false);
-    setStatus("connecting");
-    setNonce((n) => n + 1);
-    setActiveUrl(url);
-  }
-
-  function disconnect() {
-    setLiveStream(null).catch(() => {});
-    setActiveUrl("");
-    setStatus("idle");
-    setPaused(false);
-  }
+  // Share the stream with farmers while this page is open, and stop sharing when leaving it
+  useEffect(() => {
+    if (!linkOk) return undefined;
+    setLiveStream(streamUrl).catch(() => setToast("Showing here, but farmers can't see it yet."));
+    return () => { setLiveStream(null).catch(() => {}); };
+  }, [streamUrl, linkOk]);
 
   function reconnect() {
     setPaused(false);
@@ -89,21 +70,21 @@ function DroneFeed() {
 
   // Give up if the first frame never arrives
   useEffect(() => {
-    if (status !== "connecting" || !activeUrl) return;
+    if (status !== "connecting" || !linkOk) return undefined;
     const id = setTimeout(() => setStatus("failed"), CONNECT_TIMEOUT_MS);
     return () => clearTimeout(id);
-  }, [status, activeUrl, nonce]);
+  }, [status, linkOk, nonce]);
 
   // Flight timer
   useEffect(() => {
-    if (status !== "live" || paused) return;
+    if (status !== "live" || paused) return undefined;
     const id = setInterval(() => setElapsed((e) => e + 1), 1000);
     return () => clearInterval(id);
   }, [status, paused]);
 
   // Ask the server for new model results (Black Sigatoka / Healthy) every few seconds
   useEffect(() => {
-    if (!activeUrl) return;
+    if (!linkOk) return undefined;
     let cancelled = false;
 
     async function poll() {
@@ -138,10 +119,10 @@ function DroneFeed() {
     poll();
     const id = setInterval(poll, POLL_MS);
     return () => { cancelled = true; clearInterval(id); };
-  }, [activeUrl]);
+  }, [linkOk]);
 
   useEffect(() => {
-    if (!toast) return;
+    if (!toast) return undefined;
     const id = setTimeout(() => setToast(""), 4000);
     return () => clearTimeout(id);
   }, [toast]);
@@ -149,7 +130,7 @@ function DroneFeed() {
   function takeScreenshot() {
     const el = mediaRef.current;
     if (!el || status !== "live" || paused) {
-      setToast("Nothing to capture yet. Connect to the drone first.");
+      setToast("Nothing to capture yet. Wait for the drone video to appear.");
       return;
     }
     try {
@@ -179,71 +160,52 @@ function DroneFeed() {
   return (
     <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
       <div className="xl:col-span-2">
-        {/* Stream link */}
-        <div className="flex gap-2">
-          <input
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter" && !activeUrl) connect(); }}
-            disabled={!!activeUrl}
-            aria-label="Drone stream link"
-            placeholder="Paste the drone stream link, e.g. http://192.168.4.1:8080/video"
-            className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#1B4332]/20 disabled:bg-gray-50 disabled:text-gray-500"
-          />
-          {activeUrl ? (
-            <button onClick={disconnect}
-              className="px-5 rounded-lg border border-red-200 bg-red-50 text-red-500 text-sm font-semibold hover:bg-red-100 transition">
-              Disconnect
-            </button>
-          ) : (
-            <button onClick={connect}
-              className="px-5 rounded-lg bg-[#1B4332] text-white text-sm font-semibold hover:opacity-90 transition">
-              Connect
-            </button>
-          )}
-        </div>
-        {formError && <p className="text-xs text-red-500 font-medium mt-1.5">{formError}</p>}
-        <p className="text-[11px] text-gray-400 mt-1.5 mb-3">
-          First connect your computer to the drone&apos;s Wi-Fi, then paste the link your drone gives for its video.
-        </p>
-
         {/* Feed */}
         <div className="relative overflow-hidden rounded-2xl bg-black" style={{ height: FEED_H }}>
-          {activeUrl && !paused && (
-            isVideoUrl(activeUrl) ? (
-              <video key={nonce} ref={mediaRef} src={activeUrl} autoPlay muted playsInline
+          {linkOk && !paused && (
+            isVideoUrl(streamUrl) ? (
+              <video key={nonce} ref={mediaRef} src={streamUrl} autoPlay muted playsInline
                 onPlaying={() => setStatus("live")} onError={() => setStatus("failed")}
                 className="absolute inset-0 w-full h-full object-contain bg-black" />
             ) : (
-              <img key={nonce} ref={mediaRef} src={activeUrl} alt="Drone camera feed"
+              <img key={nonce} ref={mediaRef} src={streamUrl} alt="Drone camera feed"
                 onLoad={() => setStatus("live")} onError={() => setStatus("failed")}
                 className="absolute inset-0 w-full h-full object-contain bg-black" />
             )
           )}
 
-          {/* Messages over the feed */}
-          {!activeUrl && (
+          {/* No usable link saved */}
+          {!linkOk && (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-8 bg-[#10201a]">
               <Wifi size={34} className="text-emerald-200/60 mb-3" />
-              <p className="text-white text-sm font-semibold">Not connected to the drone</p>
-              <p className="text-emerald-100/60 text-xs mt-1 max-w-xs">
-                Connect to the drone&apos;s Wi-Fi, paste its stream link above, and press Connect.
+              <p className="text-white text-sm font-semibold">
+                {streamUrl ? "The saved drone link is not valid" : "No drone link saved yet"}
               </p>
+              <p className="text-emerald-100/60 text-xs mt-1 max-w-xs">
+                {streamUrl
+                  ? "The link must start with http:// or https://."
+                  : "Once a link is saved, the drone video opens here by itself."}
+              </p>
+              <Link to="/settings"
+                className="mt-4 px-4 py-1.5 rounded-lg bg-white text-[#1B4332] text-sm font-semibold hover:opacity-90">
+                Open Settings
+              </Link>
             </div>
           )}
-          {activeUrl && status === "connecting" && !paused && (
+
+          {linkOk && status === "connecting" && !paused && (
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/60">
               <p className="text-white text-sm font-semibold">Connecting to the drone…</p>
             </div>
           )}
-          {activeUrl && status === "failed" && !paused && (
+          {linkOk && status === "failed" && !paused && (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-8 bg-black/80">
               <AlertCircle size={30} className="text-red-300 mb-2" />
               <p className="text-white text-sm font-semibold">Could not show the drone video</p>
               <p className="text-gray-300 text-xs mt-1 max-w-sm">
-                {isVideoUrl(activeUrl)
+                {isVideoUrl(streamUrl)
                   ? "This browser could not play that link. Try a different video format or browser."
-                  : "Check that your computer is on the drone's Wi-Fi and that the link is correct."}
+                  : "Check that your computer is on the drone's Wi-Fi and that the link in Settings is correct."}
               </p>
               <button onClick={reconnect}
                 className="mt-4 px-4 py-1.5 rounded-lg bg-white text-[#1B4332] text-sm font-semibold hover:opacity-90">
@@ -251,13 +213,13 @@ function DroneFeed() {
               </button>
             </div>
           )}
-          {activeUrl && paused && (
+          {linkOk && paused && (
             <div className="absolute inset-0 flex items-center justify-center bg-[#10201a]">
               <p className="text-white text-sm font-semibold">Paused</p>
             </div>
           )}
 
-          {activeUrl && (
+          {linkOk && (
             <>
               <div className={`${corner} top-2 left-2 border-t-2 border-l-2`} />
               <div className={`${corner} top-2 right-2 border-t-2 border-r-2`} />
@@ -316,9 +278,9 @@ function DroneFeed() {
           </div>
         )}
 
-        {!activeUrl ? (
+        {!linkOk ? (
           <div className="bg-white border border-gray-200 rounded-xl p-3 text-sm text-gray-500">
-            Connect to the drone to start receiving results.
+            Save the drone link in Settings to start receiving results.
           </div>
         ) : flight.length === 0 ? (
           <div className="bg-white border border-gray-200 rounded-xl p-3 text-sm text-gray-500">

@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from "react";
 import { Link } from "react-router-dom";
 import {
   User, Bell, Radio, Users, FileText, Shield,
-  Save, Clock, AlertTriangle, CheckCircle, LogOut, RefreshCw, Copy, AlertCircle,
+  Save, Clock, AlertTriangle, CheckCircle, LogOut, RefreshCw, Copy, AlertCircle, Video,
 } from "lucide-react";
 import api, {
   updateProfile, changePassword, getSettings, updateSettings,
@@ -20,8 +20,29 @@ const menu = [
   { id: "security",      icon: <Shield size={16} />,   label: "Account & Security" },
 ];
 
-const NOTIF_KEYS  = ["auto_notify", "alert_threshold", "alert_cooldown_hours"];
-const FARMER_KEYS = ["farmers_can_acknowledge"];
+const NOTIF_KEYS  = ["auto_notify"];
+const FARMER_KEYS = ["farmers_can_acknowledge", "auto_deactivate_inactive"];
+const INACTIVE_DAYS = 30;
+const DEFAULT_SESSION_TIMEOUT = "30";
+
+// Drone stream link, saved in this browser. The Live page can read the same key.
+const STREAM_URL_KEY = "bg_stream_url";
+const getStreamUrl = () => {
+  try { return localStorage.getItem(STREAM_URL_KEY) || ""; } catch { return ""; }
+};
+const setStreamUrl = (url) => {
+  try {
+    if (url) localStorage.setItem(STREAM_URL_KEY, url);
+    else localStorage.removeItem(STREAM_URL_KEY);
+  } catch { /* storage blocked */ }
+};
+
+const TIMEOUT_OPTIONS = [
+  { value: "15", label: "15 minutes" },
+  { value: "30", label: "30 minutes" },
+  { value: "60", label: "1 hour" },
+];
+
 const inputCls = "w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-forest/20";
 
 // ── Small building blocks ──────────────────────────────────────────────────────
@@ -48,23 +69,6 @@ function Toggle({ label, description, checked, onChange, disabled = false, comin
       >
         <span className={`absolute top-0.5 w-4 h-4 bg-white rounded-full shadow transition-all ${checked ? "left-5" : "left-0.5"}`} />
       </button>
-    </div>
-  );
-}
-
-function SliderField({ label, description, min, max, value, onChange, unit }) {
-  return (
-    <div className="py-3.5 border-b border-gray-100 last:border-0">
-      <div className="flex items-center justify-between mb-1">
-        <p className="text-sm text-charcoal font-medium">{label}</p>
-        <span className="text-sm font-semibold text-forest">{value}{unit}</span>
-      </div>
-      {description && <p className="text-xs text-gray-400 mb-2">{description}</p>}
-      <input type="range" min={min} max={max} value={value} aria-label={label}
-        onChange={(e) => onChange(Number(e.target.value))} className="w-full accent-forest" />
-      <div className="flex justify-between text-xs text-gray-400 mt-1">
-        <span>{min}{unit}</span><span>{max}{unit}</span>
-      </div>
     </div>
   );
 }
@@ -117,6 +121,16 @@ function timeAgo(date) {
   return `${days} day${days === 1 ? "" : "s"} ago`;
 }
 
+// Read the saved timeout. If it is missing or no longer valid (e.g. the old "Never"), reset to the default.
+function readSessionTimeout() {
+  try {
+    const v = localStorage.getItem(SESSION_TIMEOUT_KEY);
+    if (TIMEOUT_OPTIONS.some((o) => o.value === v)) return v;
+    localStorage.setItem(SESSION_TIMEOUT_KEY, DEFAULT_SESSION_TIMEOUT);
+  } catch { /* storage blocked */ }
+  return DEFAULT_SESSION_TIMEOUT;
+}
+
 const logColors = {
   success: "text-green-600 bg-green-50",
   warning: "text-amber-600 bg-amber-50",
@@ -141,9 +155,12 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
   const [passwordLoading, setPasswordLoading] = useState(false);
 
   // Session timeout (saved in this browser, enforced app-wide by useIdleLogout)
-  const [sessionTimeout, setSessionTimeout] = useState(() => {
-    try { return localStorage.getItem(SESSION_TIMEOUT_KEY) || "0"; } catch { return "0"; }
-  });
+  const [sessionTimeout, setSessionTimeout] = useState(readSessionTimeout);
+
+  // Drone stream link (saved in this browser, reserved for the Live page)
+  const [streamSaved, setStreamSaved] = useState(() => getStreamUrl());
+  const [streamDraft, setStreamDraft] = useState(() => getStreamUrl());
+  const [streamMsg, setStreamMsg]     = useState("");
 
   // Saved settings (from the server)
   const [serverSettings, setServerSettings] = useState(null);
@@ -267,8 +284,24 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
     try { localStorage.setItem(SESSION_TIMEOUT_KEY, value); } catch { /* storage blocked */ }
   }
 
+  // ── Drone stream link ──
+  const streamDirty = streamDraft.trim() !== streamSaved;
+
+  function handleSaveStream() {
+    const url = streamDraft.trim();
+    if (url && !/^https?:\/\//i.test(url)) {
+      setStreamMsg("✗ The link must start with http:// or https://");
+      return;
+    }
+    setStreamUrl(url);
+    setStreamSaved(url);
+    setStreamDraft(url);
+    setStreamMsg(url ? "✓ Drone stream link saved" : "✓ Drone stream link cleared");
+  }
+
   // ── Saved settings (notifications + farmers) ──
-  const isDirty = (keys) => !!draft && !!serverSettings && keys.some((k) => draft[k] !== serverSettings[k]);
+  const isDirty = (keys) =>
+    !!draft && !!serverSettings && keys.some((k) => (draft[k] ?? false) !== (serverSettings[k] ?? false));
   const setField = (key, value) => setDraft((prev) => ({ ...prev, [key]: value }));
 
   async function saveSection(section, keys, setMsg) {
@@ -276,7 +309,7 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
     setMsg("");
     try {
       const payload = {};
-      keys.forEach((k) => { payload[k] = draft[k]; });
+      keys.forEach((k) => { payload[k] = draft[k] ?? false; });
       const saved = await updateSettings(payload);
       setServerSettings(saved);
       setDraft((prev) => ({ ...prev, ...Object.fromEntries(keys.map((k) => [k, saved[k]])) }));
@@ -287,6 +320,17 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
       setSavingSection("");
     }
   }
+
+  // ── Farmers who have been inactive for 30+ days ──
+  const inactiveFarmers = useMemo(() => {
+    if (!activity) return [];
+    const cutoff = Date.now() - INACTIVE_DAYS * 24 * 60 * 60 * 1000;
+    return activity.farmers.filter((f) => {
+      if (f.is_active === false) return false; // already deactivated
+      const last = parseServerDate(f.last_login) || parseServerDate(f.created_at);
+      return last && last.getTime() < cutoff;
+    });
+  }, [activity]);
 
   // ── UAV status (from real scans) ──
   const uav = useMemo(() => {
@@ -345,7 +389,7 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
       .sort((a, b) => (b.when?.getTime() ?? 0) - (a.when?.getTime() ?? 0) || b.seq - a.seq);
   }, [activity]);
 
-  const settingsReady = !settingsLoading && !settingsError && draft;
+  const timeoutLabel = TIMEOUT_OPTIONS.find((o) => o.value === sessionTimeout)?.label;
 
   return (
     <div className="flex gap-5">
@@ -412,7 +456,7 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
           <div className="max-w-md">
             <h3 className="font-semibold text-base text-charcoal mb-1">Notification Settings</h3>
             <p className="text-xs text-gray-400 mb-4">
-              These rules apply whenever a new disease detection is saved. Notifications appear in the Notifications page.
+              This rule applies whenever a new disease detection is saved. Notifications appear in the Notifications page.
             </p>
 
             {settingsLoading ? (
@@ -424,18 +468,6 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
                 <Toggle label="Auto-notify farmers on Black Sigatoka detection"
                   description="Creates a notification for every farmer as soon as a disease detection is saved"
                   checked={draft.auto_notify} onChange={(v) => setField("auto_notify", v)} />
-                <SliderField label="Alert threshold confidence %"
-                  description="Only send automatic alerts when detection confidence meets this level"
-                  min={50} max={100} unit="%" value={draft.alert_threshold}
-                  onChange={(v) => setField("alert_threshold", v)} />
-                <SliderField label="Notification cooldown"
-                  description="Minimum hours before the same farmer gets another automatic alert"
-                  min={0} max={24} unit="h" value={draft.alert_cooldown_hours}
-                  onChange={(v) => setField("alert_cooldown_hours", v)} />
-                <Toggle label="Send SMS alongside notification" description="Requires an SMS service to be set up"
-                  checked={false} onChange={() => {}} disabled comingSoon />
-                <Toggle label="Daily scan summary report" description="Sends a summary of all UAV scans at end of day"
-                  checked={false} onChange={() => {}} disabled comingSoon />
 
                 <div className="pt-4 space-y-2">
                   <StatusMsg msg={notifMsg} />
@@ -460,58 +492,82 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
               </button>
             </div>
 
-            {activityError ? (
-              <LoadError message={activityError} onRetry={loadActivity} />
-            ) : !uav ? (
-              <p className="text-sm text-gray-400 py-6">Loading...</p>
-            ) : (
-              <>
-                {uav.last ? (
-                  <div className="flex items-center gap-3 bg-forest-muted border border-forest/20 rounded-lg px-4 py-3">
-                    <CheckCircle size={16} className="text-forest shrink-0" />
-                    <p className="text-xs text-forest font-medium">
-                      Last scan received {timeAgo(uav.last.when)} ({formatDateTime(uav.last.when)})
-                    </p>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-3 bg-gray-50 border border-gray-200 rounded-lg px-4 py-3">
-                    <Radio size={16} className="text-gray-400 shrink-0" />
-                    <p className="text-xs text-gray-500">
-                      No scans received yet. This updates when the UAV system sends its first scan.
-                    </p>
-                  </div>
-                )}
+            {/* Drone stream link: reserved for the Live page, works without the server */}
+            <div>
+              <label htmlFor="stream-url" className="text-xs font-medium text-gray-500 block mb-1">
+                Drone stream link (Live page)
+              </label>
+              <input id="stream-url" type="text" value={streamDraft}
+                placeholder="Paste the drone stream link here"
+                onChange={(e) => { setStreamDraft(e.target.value); setStreamMsg(""); }}
+                className={`${inputCls} font-mono`} />
+              <p className="text-[11px] text-gray-400 mt-1.5">
+                Reserved for the Live page. Leave empty until you have the drone's link.
+              </p>
+              <div className="flex items-center gap-2 mt-3">
+                <SaveButton onClick={handleSaveStream} disabled={!streamDirty}>Save Link</SaveButton>
+                <Link to="/live"
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg border border-gray-200 text-sm font-medium text-gray-600 hover:bg-gray-50 transition-colors">
+                  <Video size={15} />Open Live
+                </Link>
+              </div>
+              <StatusMsg msg={streamMsg} />
+            </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="border border-gray-200 rounded-lg px-4 py-3">
-                    <p className="text-[11px] text-gray-400">Total scans</p>
-                    <p className="text-lg font-semibold text-charcoal">{uav.total}</p>
+            <div className="border-t border-gray-100 pt-4 space-y-4">
+              {activityError ? (
+                <LoadError message={activityError} onRetry={loadActivity} />
+              ) : !uav ? (
+                <p className="text-sm text-gray-400 py-6">Loading...</p>
+              ) : (
+                <>
+                  {uav.last ? (
+                    <div className="flex items-center gap-3 bg-forest-muted border border-forest/20 rounded-lg px-4 py-3">
+                      <CheckCircle size={16} className="text-forest shrink-0" />
+                      <p className="text-xs text-forest font-medium">
+                        Last scan received {timeAgo(uav.last.when)} ({formatDateTime(uav.last.when)})
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-3 bg-gray-50 border border-gray-200 rounded-lg px-4 py-3">
+                      <Radio size={16} className="text-gray-400 shrink-0" />
+                      <p className="text-xs text-gray-500">
+                        No scans received yet. This updates when the UAV system sends its first scan.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="border border-gray-200 rounded-lg px-4 py-3">
+                      <p className="text-[11px] text-gray-400">Total scans</p>
+                      <p className="text-lg font-semibold text-charcoal">{uav.total}</p>
+                    </div>
+                    <div className="border border-gray-200 rounded-lg px-4 py-3">
+                      <p className="text-[11px] text-gray-400">Devices seen</p>
+                      <p className="text-sm font-semibold text-charcoal truncate" title={uav.devices.join(", ")}>
+                        {uav.devices.length ? uav.devices.join(", ") : "—"}
+                      </p>
+                    </div>
                   </div>
-                  <div className="border border-gray-200 rounded-lg px-4 py-3">
-                    <p className="text-[11px] text-gray-400">Devices seen</p>
-                    <p className="text-sm font-semibold text-charcoal truncate" title={uav.devices.join(", ")}>
-                      {uav.devices.length ? uav.devices.join(", ") : "—"}
+
+                  <div>
+                    <label className="text-xs font-medium text-gray-500 block mb-1">Server address (scan results)</label>
+                    <div className="flex items-center gap-2">
+                      <input value={api.defaults.baseURL} readOnly
+                        className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm font-mono bg-gray-50 text-gray-600" />
+                      <button onClick={copyApiAddress}
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-gray-200 text-sm text-gray-600 hover:bg-gray-50 transition-colors">
+                        <Copy size={14} />{copied ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-gray-400 mt-1.5">
+                      The UAV system saves results to <span className="font-mono">POST /scans</span> and{" "}
+                      <span className="font-mono">POST /detections</span> on this address (sign in with an admin account first).
                     </p>
                   </div>
-                </div>
-
-                <div>
-                  <label className="text-xs font-medium text-gray-500 block mb-1">Server address</label>
-                  <div className="flex items-center gap-2">
-                    <input value={api.defaults.baseURL} readOnly
-                      className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm font-mono bg-gray-50 text-gray-600" />
-                    <button onClick={copyApiAddress}
-                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-gray-200 text-sm text-gray-600 hover:bg-gray-50 transition-colors">
-                      <Copy size={14} />{copied ? "Copied" : "Copy"}
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-gray-400 mt-1.5">
-                    The UAV system saves results to <span className="font-mono">POST /scans</span> and{" "}
-                    <span className="font-mono">POST /detections</span> on this address (sign in with an admin account first).
-                  </p>
-                </div>
-              </>
-            )}
+                </>
+              )}
+            </div>
           </div>
         )}
 
@@ -539,11 +595,33 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
                 <div className="space-y-1">
                   <Toggle label="Allow farmers to mark notifications as read"
                     description="When off, farmers can still see their notifications but cannot update them"
-                    checked={draft.farmers_can_acknowledge} onChange={(v) => setField("farmers_can_acknowledge", v)} />
+                    checked={!!draft.farmers_can_acknowledge}
+                    onChange={(v) => setField("farmers_can_acknowledge", v)} />
                   <Toggle label="Auto-deactivate inactive farmer accounts"
-                    description="Deactivate accounts with no activity for 30 days"
-                    checked={false} onChange={() => {}} disabled comingSoon />
+                    description={`Deactivate accounts with no login for ${INACTIVE_DAYS} days`}
+                    checked={!!draft.auto_deactivate_inactive}
+                    onChange={(v) => setField("auto_deactivate_inactive", v)} />
                 </div>
+
+                {draft.auto_deactivate_inactive && activity && (
+                  <div className={`rounded-lg border px-4 py-3 text-xs ${
+                    inactiveFarmers.length ? "bg-amber-50 border-amber-200 text-amber-700" : "bg-gray-50 border-gray-200 text-gray-500"
+                  }`}>
+                    {inactiveFarmers.length ? (
+                      <>
+                        <p className="font-medium">
+                          {inactiveFarmers.length} farmer{inactiveFarmers.length === 1 ? "" : "s"} inactive for {INACTIVE_DAYS}+ days:
+                        </p>
+                        <p className="mt-1">
+                          {inactiveFarmers.map((f) => f.full_name || `Farmer #${f.user_id}`).join(", ")}
+                        </p>
+                      </>
+                    ) : (
+                      <p>No farmers have been inactive for {INACTIVE_DAYS}+ days.</p>
+                    )}
+                  </div>
+                )}
+
                 <StatusMsg msg={farmerMsg} />
                 <SaveButton onClick={() => saveSection("farmer", FARMER_KEYS, setFarmerMsg)}
                   disabled={!isDirty(FARMER_KEYS)} loading={savingSection === "farmer"}>
@@ -627,14 +705,15 @@ export default function Settings({ admin, onLogout, onAdminUpdate }) {
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <p className="text-sm text-charcoal font-medium">Session Timeout</p>
-                    <p className="text-xs text-gray-400 mt-0.5">Sign out automatically after no activity. Applies to this browser.</p>
+                    <p className="text-xs text-gray-400 mt-0.5">
+                      You will be signed out after {timeoutLabel} of no activity. Applies to this browser.
+                    </p>
                   </div>
                   <select value={sessionTimeout} onChange={(e) => handleTimeoutChange(e.target.value)} aria-label="Session timeout"
                     className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-forest/20">
-                    <option value="0">Never</option>
-                    <option value="15">15 minutes</option>
-                    <option value="30">30 minutes</option>
-                    <option value="60">1 hour</option>
+                    {TIMEOUT_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>{o.label}</option>
+                    ))}
                   </select>
                 </div>
               </div>
